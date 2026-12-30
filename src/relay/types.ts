@@ -65,10 +65,21 @@ export interface SubscriptionHandle {
 export interface SubscribeOptions {
   /** Filter to specific relay URLs (default: all connected) */
   relayUrls?: string[];
-  /** Called when subscription reaches end of stored events */
+  /**
+   * Every relay has finished, and at least one of them answered: it sent the end
+   * of its stored events. Only now may "nothing came" mean "there is none".
+   */
   oneose?: () => void;
-  /** Called on subscription close */
+  /**
+   * Every relay has closed the subscription. Without an `oneose` before it, the
+   * read FAILED (refused, dropped): do not take it as empty.
+   */
   onclose?: () => void;
+  /**
+   * How long nostr-tools waits before it reports an end that no relay sent
+   * (default 4.4 s). Set it beyond your own time limit to tell silence apart.
+   */
+  eoseTimeout?: number;
 }
 
 /**

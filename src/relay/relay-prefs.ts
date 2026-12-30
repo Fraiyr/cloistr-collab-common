@@ -14,6 +14,7 @@
 import type { Event, Filter } from 'nostr-tools';
 import { nextCreatedAt } from './created-at.js';
 import { getServiceConfig } from '../config/index.js';
+import type { SubscribeOptions } from './types.js';
 
 /**
  * Relay preference entry
@@ -110,6 +111,23 @@ export function _defaultRelayPrefsConfig(): Required<RelayPrefsConfig> {
  */
 const cache = new Map<string, RelayPrefs>();
 
+/** What a direct read needs from a relay pool. RelayPool fits. */
+export interface RelayPrefsPool {
+  subscribe: (
+    filters: Filter[],
+    onEvent: (event: Event) => void,
+    options?: Pick<SubscribeOptions, 'oneose' | 'onclose' | 'eoseTimeout'>
+  ) => { close: () => void };
+}
+
+/** The preferences could not be read. Never the same as "this user has none". */
+export class RelayPrefsReadError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super('Your relay list could not be read just now', options);
+    this.name = 'RelayPrefsReadError';
+  }
+}
+
 /**
  * Get relay preferences for a pubkey
  *
@@ -119,17 +137,16 @@ const cache = new Map<string, RelayPrefs>();
  * 3. Query relay directly for cloistr-relays
  * 4. Query relay directly for NIP-65
  * 5. Return defaults
+ *
+ * Defaults mean "this user has no preferences", so they are returned only when
+ * a relay said so (or discovery did, and there is no pool to ask). If the read
+ * failed this throws RelayPrefsReadError and caches nothing: keep the relays you
+ * have, and the next call asks again.
  */
 export async function getRelayPrefs(
   pubkey: string,
   config: RelayPrefsConfig = {},
-  relayPool?: {
-    subscribe: (
-      filters: Filter[],
-      onEvent: (event: Event) => void,
-      options?: { oneose?: () => void }
-    ) => { close: () => void };
-  }
+  relayPool?: RelayPrefsPool
 ): Promise<RelayPrefs> {
   const cfg = { ..._defaultRelayPrefsConfig(), ...config };
 
@@ -144,6 +161,7 @@ export async function getRelayPrefs(
   }
 
   // Try discovery service first (fast path)
+  let discoveryError: unknown = null;
   try {
     const prefs = await queryDiscovery(pubkey, cfg);
     if (prefs) {
@@ -151,21 +169,33 @@ export async function getRelayPrefs(
       return prefs;
     }
   } catch (err) {
+    discoveryError = err;
     console.warn('RelayPrefs: Discovery query failed:', err);
   }
 
-  // Try direct relay query if pool is available
-  if (relayPool) {
-    try {
-      const prefs = await queryRelayDirect(pubkey, relayPool, cfg);
-      if (prefs) {
-        setCache(pubkey, prefs);
-        return prefs;
-      }
-    } catch (err) {
-      console.warn('RelayPrefs: Direct relay query failed:', err);
-    }
+  if (!relayPool) {
+    if (discoveryError) throw new RelayPrefsReadError({ cause: discoveryError });
+    // Not cached: discovery only indexes relays, and one can be asked later.
+    return defaultPrefs(cfg);
   }
+
+  const own = await queryForEvent(pubkey, RELAY_PREFS_KIND, RELAY_PREFS_D_TAG, relayPool, cfg);
+  if (own.prefs) {
+    own.prefs.source = 'cloistr-relays';
+    setCache(pubkey, own.prefs);
+    return own.prefs;
+  }
+
+  // Fallback to NIP-65 (kind:10002)
+  const nip65 = await queryForEvent(pubkey, NIP65_KIND, null, relayPool, cfg);
+  if (nip65.prefs) {
+    nip65.prefs.source = 'nip65';
+    // Not cached if the first read failed: cloistr-relays would win, and may exist.
+    if (own.answered) setCache(pubkey, nip65.prefs);
+    return nip65.prefs;
+  }
+
+  if (!own.answered || !nip65.answered) throw new RelayPrefsReadError({ cause: discoveryError ?? undefined });
 
   // Final fallback: default relay
   const prefs = defaultPrefs(cfg);
@@ -240,143 +270,43 @@ function parseDiscoveryResponse(data: DiscoveryResponse): RelayPrefs | null {
   };
 }
 
-/**
- * Query relay directly for cloistr-relays or NIP-65 event
- */
-async function queryRelayDirect(
-  pubkey: string,
-  relayPool: {
-    subscribe: (
-      filters: Filter[],
-      onEvent: (event: Event) => void,
-      options?: { oneose?: () => void }
-    ) => { close: () => void };
-  },
-  config: Required<RelayPrefsConfig>
-): Promise<RelayPrefs | null> {
-  // First try cloistr-relays (kind:30078 d=cloistr-relays)
-  let prefs = await queryForEvent(pubkey, RELAY_PREFS_KIND, RELAY_PREFS_D_TAG, relayPool, config);
-  if (prefs) {
-    prefs.source = 'cloistr-relays';
-    return prefs;
-  }
-
-  // Fallback to NIP-65 (kind:10002)
-  prefs = await queryForNIP65(pubkey, relayPool, config);
-  if (prefs) {
-    prefs.source = 'nip65';
-    return prefs;
-  }
-
-  return null;
-}
-
-/**
- * Query for a specific addressable event
- */
+/** One direct read. `answered`: a relay said that was all; otherwise it failed. */
 function queryForEvent(
   pubkey: string,
   kind: number,
-  dTag: string,
-  relayPool: {
-    subscribe: (
-      filters: Filter[],
-      onEvent: (event: Event) => void,
-      options?: { oneose?: () => void }
-    ) => { close: () => void };
-  },
+  dTag: string | null,
+  relayPool: RelayPrefsPool,
   config: Required<RelayPrefsConfig>
-): Promise<RelayPrefs | null> {
+): Promise<{ prefs: RelayPrefs | null; answered: boolean }> {
   return new Promise((resolve) => {
-    let resolved = false;
-    let event: Event | null = null;
+    let newest: Event | null = null;
+    let sub: { close: () => void } | null = null;
+    let done = false;
 
-    const filter: Filter = {
-      kinds: [kind],
-      authors: [pubkey],
-      '#d': [dTag],
-      limit: 1,
+    const finish = (answered: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timeout);
+      sub?.close();
+      resolve({ prefs: newest ? parseRelayTags(newest.tags) : null, answered });
     };
+    const timeout = setTimeout(() => finish(false), config.queryTimeout);
 
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        sub.close();
-        resolve(event ? parseRelayTags(event.tags) : null);
-      }
-    }, config.queryTimeout);
-
-    const sub = relayPool.subscribe(
-      [filter],
+    sub = relayPool.subscribe(
+      [{ kinds: [kind], authors: [pubkey], ...(dTag === null ? {} : { '#d': [dTag] }), limit: 1 }],
       (e) => {
-        if (!resolved) {
-          event = e;
-        }
+        // Several relays may hold different versions.
+        if (!done && (!newest || e.created_at > newest.created_at)) newest = e;
       },
       {
-        oneose: () => {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timeout);
-            sub.close();
-            resolve(event ? parseRelayTags(event.tags) : null);
-          }
-        },
+        oneose: () => finish(true),
+        onclose: () => finish(false),
+        // Beyond our own limit, or a silent relay would pass for an answer.
+        eoseTimeout: config.queryTimeout * 2,
       }
     );
-  });
-}
-
-/**
- * Query for NIP-65 relay list
- */
-function queryForNIP65(
-  pubkey: string,
-  relayPool: {
-    subscribe: (
-      filters: Filter[],
-      onEvent: (event: Event) => void,
-      options?: { oneose?: () => void }
-    ) => { close: () => void };
-  },
-  config: Required<RelayPrefsConfig>
-): Promise<RelayPrefs | null> {
-  return new Promise((resolve) => {
-    let resolved = false;
-    let event: Event | null = null;
-
-    const filter: Filter = {
-      kinds: [NIP65_KIND],
-      authors: [pubkey],
-      limit: 1,
-    };
-
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        sub.close();
-        resolve(event ? parseRelayTags(event.tags) : null);
-      }
-    }, config.queryTimeout);
-
-    const sub = relayPool.subscribe(
-      [filter],
-      (e) => {
-        if (!resolved) {
-          event = e;
-        }
-      },
-      {
-        oneose: () => {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timeout);
-            sub.close();
-            resolve(event ? parseRelayTags(event.tags) : null);
-          }
-        },
-      }
-    );
+    // Finished before subscribe returned: there was no handle to close yet.
+    if (done) sub.close();
   });
 }
 

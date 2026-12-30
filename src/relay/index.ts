@@ -57,6 +57,7 @@ export { nextCreatedAt } from './created-at.js';
 // Export relay preferences
 export {
   getRelayPrefs,
+  RelayPrefsReadError,
   invalidateCache,
   createRelayPrefsEvent,
   RELAY_PREFS_KIND,
@@ -67,4 +68,5 @@ export type {
   RelayPref,
   RelayPrefs,
   RelayPrefsConfig,
+  RelayPrefsPool,
 } from './relay-prefs.js';
