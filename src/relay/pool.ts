@@ -272,7 +272,25 @@ export class RelayPool {
     const targetUrls = options.relayUrls || this.getConnectedRelays();
     const subscriptions: Array<{ relay: Relay; sub: ReturnType<Relay['subscribe']> }> = [];
     const seenEvents = new Set<string>();
-    let eoseCount = 0;
+    // Relays that said "that is all", and those that ended the subscription.
+    const answered = new Set<string>();
+    const closed = new Set<string>();
+    let finished = false;
+    let allClosed = false;
+    let opening = true; // not all relays have been asked yet
+    const settle = () => {
+      if (opening) return;
+      const every = (done: (url: string) => boolean) =>
+        subscriptions.length > 0 && subscriptions.every(({ relay }) => done(relay.url));
+      if (!finished && every((url) => answered.has(url) || closed.has(url))) {
+        finished = true;
+        if (answered.size > 0) options.oneose?.();
+      }
+      if (!allClosed && every((url) => closed.has(url))) {
+        allClosed = true;
+        options.onclose?.();
+      }
+    };
 
     for (const url of targetUrls) {
       const state = this.relays.get(url);
@@ -280,7 +298,8 @@ export class RelayPool {
         continue;
       }
 
-      const sub = state.relay.subscribe(filters, {
+      const { relay } = state;
+      const sub = relay.subscribe(filters, {
         onevent: (event: Event) => {
           // Deduplicate events across relays
           if (seenEvents.has(event.id)) {
@@ -290,20 +309,20 @@ export class RelayPool {
           onEvent(event);
         },
         oneose: () => {
-          eoseCount++;
-          if (eoseCount === subscriptions.length) {
-            options.oneose?.();
-          }
+          answered.add(relay.url);
+          settle();
         },
         onclose: () => {
-          if (subscriptions.length === 1) {
-            options.onclose?.();
-          }
+          closed.add(relay.url);
+          settle();
         },
+        ...(options.eoseTimeout ? { eoseTimeout: options.eoseTimeout } : {}),
       });
 
-      subscriptions.push({ relay: state.relay, sub });
+      subscriptions.push({ relay, sub });
     }
+    opening = false;
+    settle();
 
     return {
       id,

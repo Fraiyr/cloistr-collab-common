@@ -35,6 +35,8 @@ export function useSubscription(
     setIsLoading(true);
     setError(null);
     const eventSet = new Set<string>();
+    let answered = false;
+    let left = false;
 
     const sub = subscribe(
       filters,
@@ -47,13 +49,23 @@ export function useSubscription(
       {
         ...options,
         oneose: () => {
+          answered = true;
           setIsLoading(false);
           options?.oneose?.();
+        },
+        onclose: () => {
+          // Refused or dropped before any relay said that was all.
+          if (!answered && !left) {
+            setIsLoading(false);
+            setError('No relay answered');
+          }
+          options?.onclose?.();
         },
       }
     );
 
     return () => {
+      left = true;
       sub.close();
     };
   }, [filterKey, state.isConnected, enabled]);
@@ -331,7 +343,7 @@ export function useRelayPrefsHook(
             subscribe: (
               filters: Filter[],
               onEvent: (event: Event) => void,
-              options?: { oneose?: () => void }
+              options?: SubscribeOptions
             ) => subscribe(filters, onEvent, options),
           }
         : undefined;

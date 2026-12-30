@@ -118,6 +118,7 @@ export { RelayPool, createRelayPool } from './relay/pool.js';
 
 export {
   getRelayPrefs,
+  RelayPrefsReadError,
   invalidateCache,
   createRelayPrefsEvent,
   RELAY_PREFS_KIND,
@@ -128,6 +129,7 @@ export type {
   RelayPref,
   RelayPrefs,
   RelayPrefsConfig,
+  RelayPrefsPool,
 } from './relay/relay-prefs.js';
 
 // ── Sharing ─────────────────────────────────────────────────────────────────
