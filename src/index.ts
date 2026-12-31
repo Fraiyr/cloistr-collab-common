@@ -70,6 +70,9 @@ export {
 
 // Config module - Document IDs and service URLs
 export * from './config/index.js';
+// By name: @cloistr/auth 2 exports a class of the same name (its error has `key`,
+// ours `keys`), and two `export *` of one name export neither.
+export { RuntimeConfigError } from './config/index.js';
 
 // Components module - Shared React UI components
 // Use subpath import: import { ... } from '@cloistr/collab-common/components'
