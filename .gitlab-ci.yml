@@ -11,6 +11,9 @@ include:
   - project: 'coldforge/ci-templates'
     ref: main
     file: '/templates/npm-publish.yml'
+  - project: 'coldforge/ci-templates'
+    ref: main
+    file: '/templates/vuln-gate.yml'
 
 variables:
   NODE_VERSION: "22"
@@ -81,3 +84,8 @@ trigger-renovate:
   only:
     - master
     - tags
+
+# Red when a merge request adds a library with a known flaw. How to read it, and
+# how to let one pass: ci-templates, templates/vuln-gate.yml.
+vuln:npm:
+  extends: .vuln-gate-npm
